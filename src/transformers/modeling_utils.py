@@ -83,6 +83,9 @@ from .integrations.tensor_parallel import (
     shard_and_distribute_module,
     verify_tp_plan,
 )
+
+from .integrations.kt import _get_kt_config, is_kt_expert_loading_enabled
+
 from .loss.loss_utils import LOSS_MAPPING
 from .modeling_flash_attention_utils import lazy_import_flash_attention, lazy_import_paged_flash_attention
 from .modeling_rope_utils import ROPE_INIT_FUNCTIONS
@@ -297,11 +300,18 @@ def load_state_dict(
     """
     Reads a `safetensor` or a `.bin` checkpoint file. We load the checkpoint on "cpu" by default.
     """
+    skip_kt_experts = is_kt_expert_loading_enabled()
+    if skip_kt_experts and os.environ.get("ACCELERATE_KT_DEBUG", "0") == "1":
+        print(f"[KT load_state_dict] Skipping expert keys from checkpoint: {checkpoint_file}")
+    kt_expert_regex = re.compile(r"\.experts\.\d+\.")
+
     # Use safetensors if possible
     if checkpoint_file.endswith(".safetensors"):
         with safe_open(checkpoint_file, framework="pt") as f:
             state_dict = {}
             for k in f.keys():
+                if skip_kt_experts and kt_expert_regex.search(k):
+                    continue
                 if map_location == "meta":
                     _slice = f.get_slice(k)
                     k_dtype = _slice.get_dtype()
@@ -322,8 +332,10 @@ def load_state_dict(
     if isinstance(checkpoint_file, str) and map_location != "meta" and is_zipfile(checkpoint_file):
         extra_args = {"mmap": True}
 
-    return torch.load(checkpoint_file, map_location=map_location, weights_only=weights_only, **extra_args)
-
+    state_dict = torch.load(checkpoint_file, map_location=map_location, weights_only=weights_only, **extra_args)
+    if skip_kt_experts:
+        state_dict = {k: v for k, v in state_dict.items() if not kt_expert_regex.search(k)}
+    return state_dict
 
 def _end_ptr(tensor: torch.Tensor) -> int:
     # extract the end of the pointer if the tensor is a slice of a bigger tensor
@@ -4136,6 +4148,28 @@ class PreTrainedModel(nn.Module, EmbeddingAccessMixin, ModuleUtilsMixin, PushToH
         )
         loading_info, disk_offload_index = cls._load_pretrained_model(model, state_dict, checkpoint_files, load_config)
         loading_info = cls._finalize_model_loading(model, load_config, loading_info)
+
+        
+        
+        if is_kt_expert_loading_enabled():
+            kt_config = _get_kt_config()
+            if kt_config is not None:
+                try:
+                    from accelerate.utils.kt_moe import wrap_moe_layers_with_kt_wrapper
+
+                    # checkpoint_files and sharded_metadata are already stashed on kt_config
+                    # by load_shard_file; ensure they're available for wrapping.
+                    if getattr(kt_config, "kt_checkpoint_files", None) is None and checkpoint_files is not None:
+                        kt_config.kt_checkpoint_files = checkpoint_files
+                    if getattr(kt_config, "kt_sharded_metadata", None) is None and sharded_metadata is not None:
+                        kt_config.kt_sharded_metadata = sharded_metadata
+
+                    wrappers = wrap_moe_layers_with_kt_wrapper(model, kt_config)
+                    model._kt_wrappers = wrappers
+                    logger.info(f"[KT] Wrapped {len(wrappers)} MoE layers in from_pretrained")
+                except Exception as e:
+                    logger.warning(f"[KT] Failed to wrap MoE layers in from_pretrained: {e}")
+        
         model.eval()  # Set model in evaluation mode to deactivate Dropout modules by default
         model.set_use_kernels(use_kernels, kernel_config)
 
@@ -4261,6 +4295,21 @@ class PreTrainedModel(nn.Module, EmbeddingAccessMixin, ModuleUtilsMixin, PushToH
                 disk_offload_index=disk_offload_index,
             )
 
+            skip_kt_experts = is_kt_expert_loading_enabled()
+            kt_expert_regex = re.compile(r"\.experts\.\d+\.")
+
+            if skip_kt_experts:
+                mismatched_keys = [k for k in loading_info.mismatched_keys if not kt_expert_regex.search(k)]
+                loading_info.mismatched_keys = set(mismatched_keys)
+                for name, param in model.named_parameters(recurse=True):
+                if param.device.type != "meta" or not kt_expert_regex.search(name):
+                    continue
+                module, param_name = get_module_from_name(model, name)
+                setattr(
+                    module,
+                    param_name,
+                    nn.Parameter(torch.empty(param.shape, device="cpu", dtype=param.dtype), requires_grad=False),
+                )
             # finally close all opened file pointers
             for k in all_pointer:
                 k.__exit__(None, None, None)

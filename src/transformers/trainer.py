@@ -210,6 +210,8 @@ if is_sagemaker_mp_enabled():
 if is_peft_available():
     from peft import PeftModel
 
+_accelerate_supports_kt_config = False
+
 if is_accelerate_available():
     from accelerate import Accelerator, skip_first_batches
     from accelerate.state import AcceleratorState
@@ -225,6 +227,21 @@ if is_accelerate_available():
         save_fsdp_optimizer,
     )
     from accelerate.utils.memory import clear_device_cache
+
+    try:
+        from accelerate.utils import (
+            KTransformersPlugin,
+            get_kt_lora_params,
+            kt_adapt_peft_lora,
+            save_kt_moe_to_adapter,
+            sync_kt_lora_gradients,
+            update_kt_lora_pointers,
+        )
+
+        _accelerate_supports_kt_config = "kt_config" in inspect.signature(Accelerator).parameters
+    except ImportError:
+        KTransformersPlugin = None
+        get_kt_lora_params = kt_adapt_peft_lora = save_kt_moe_to_adapter = sync_kt_lora_gradients = update_kt_lora_pointers = None
 
     if is_deepspeed_available():
         from accelerate.utils import DeepSpeedSchedulerWrapper
@@ -696,6 +713,7 @@ class Trainer:
             "mixed_precision": self.args.mixed_precision,
             "deepspeed_plugin": self.args.deepspeed_plugin,
         }
+        
         args.update(kwargs)
 
         if self.args.ddp_find_unused_parameters is not None:
@@ -773,6 +791,8 @@ class Trainer:
         gradient_accumulation_plugin = GradientAccumulationPlugin(**grad_acc_kwargs)
 
         accelerator_config = self.args.accelerator_config.to_dict()
+        kt_config_dict = accelerator_config.pop("kt_config", None)
+
 
         # Extract dataloader config params from accelerator config
         dataloader_params = ["split_batches", "dispatch_batches", "even_batches", "use_seedable_sampler"]
@@ -803,6 +823,24 @@ class Trainer:
             gradient_accumulation_plugin=gradient_accumulation_plugin,
         )
 
+        if kt_config_dict is not None:
+            if not _accelerate_supports_kt_config:
+                raise ImportError(
+                    "The installed `accelerate` version does not support `kt_config`. "
+                    "Please upgrade `accelerate` or remove `kt_config` from `accelerator_config`."
+                )
+            if KTransformersPlugin is None:
+                raise ImportError(
+                    "KTransformersPlugin could not be imported from `accelerate`. Please upgrade to a version that includes it."
+                )
+            if isinstance(kt_config_dict, dict):
+                args["kt_config"] = KTransformersPlugin(**kt_config_dict)
+            elif isinstance(kt_config_dict, KTransformersPlugin):
+                args["kt_config"] = kt_config_dict
+            else:
+                raise TypeError("`kt_config` must be a dict or KTransformersPlugin instance.")
+        
+
         # create accelerator object
         self.accelerator = Accelerator(**args)
         # some Trainer classes need to use `gather` instead of `gather_for_metrics`, thus we store a flag
@@ -816,7 +854,7 @@ class Trainer:
         # deepspeed and accelerate flags covering both trainer args and accelerate launcher
         self.is_deepspeed_enabled = getattr(self.accelerator.state, "deepspeed_plugin", None) is not None
         self.is_fsdp_enabled = getattr(self.accelerator.state, "fsdp_plugin", None) is not None
-
+        self.is_kt_enabled = _accelerate_supports_kt_config and getattr(self.accelerator.state, "kt_config", None) is not None
         # post accelerator creation setup
         if self.is_fsdp_enabled:
             fsdp_plugin = self.accelerator.state.fsdp_plugin
@@ -1195,6 +1233,127 @@ class Trainer:
                 if "optimizer_dict" in optimizer_kwargs:
                     optimizer_grouped_parameters = optimizer_kwargs.pop("optimizer_dict")
 
+                if (
+                self.is_kt_enabled
+                and isinstance(optimizer_grouped_parameters, list)
+                and optimizer_grouped_parameters
+                and isinstance(optimizer_grouped_parameters[0], dict)
+                and "params" in optimizer_grouped_parameters[0]
+            ):
+                split_groups = []
+                for group in optimizer_grouped_parameters:
+                    params = group.get("params", [])
+                    cpu_params = []
+                    cuda_params = []
+                    other_params = []
+                    for p in params:
+                        device_type = getattr(getattr(p, "device", None), "type", None)
+                        if device_type == "cpu":
+                            cpu_params.append(p)
+                        elif device_type == "cuda":
+                            cuda_params.append(p)
+                        else:
+                            other_params.append(p)
+
+                    base_group = {k: v for k, v in group.items() if k != "params"}
+                    if cpu_params:
+                        g = dict(base_group)
+                        g["params"] = cpu_params
+                        split_groups.append(g)
+                    if cuda_params:
+                        g = dict(base_group)
+                        g["params"] = cuda_params
+                        split_groups.append(g)
+                    if other_params:
+                        g = dict(base_group)
+                        g["params"] = other_params
+                        split_groups.append(g)
+
+                optimizer_grouped_parameters = split_groups
+
+            is_fsdp2 = self.is_fsdp_enabled and (getattr(self.accelerator.state.fsdp_plugin, "fsdp_version", 1) == 2)
+            if (
+                self.is_kt_enabled
+                and get_kt_lora_params is not None
+                and not is_fsdp2
+                and isinstance(optimizer_grouped_parameters, list)
+                and optimizer_grouped_parameters
+                and isinstance(optimizer_grouped_parameters[0], dict)
+                and "params" in optimizer_grouped_parameters[0]
+            ):
+                kt_model = self.accelerator.unwrap_model(opt_model, keep_torch_compile=False)
+                wrappers = getattr(kt_model, "_kt_wrappers", None)
+                if wrappers is None:
+                    base_model = kt_model
+                    for attr in ("base_model", "model"):
+                        if hasattr(base_model, attr):
+                            base_model = getattr(base_model, attr)
+                            wrappers = getattr(base_model, "_kt_wrappers", None)
+                            if wrappers:
+                                break
+
+                storage_to_fused_param = {}
+                if wrappers:
+                    lora_keys = (
+                        "gate_lora_a",
+                        "gate_lora_b",
+                        "up_lora_a",
+                        "up_lora_b",
+                        "down_lora_a",
+                        "down_lora_b",
+                    )
+                    for wrapper in wrappers:
+                        backend_wrapper = getattr(wrapper, "wrapper", None)
+                        if backend_wrapper is None:
+                            continue
+                        fused_params = {}
+                        for key in lora_keys:
+                            tensor = getattr(backend_wrapper, key, None)
+                            if not isinstance(tensor, torch.Tensor):
+                                continue
+                            fused_param = nn.Parameter(tensor, requires_grad=True)
+                            grad_tensor = getattr(backend_wrapper, f"grad_{key}", None)
+                            if isinstance(grad_tensor, torch.Tensor):
+                                fused_param.grad = grad_tensor
+                            storage_to_fused_param[tensor.untyped_storage().data_ptr()] = fused_param
+                            fused_params[key] = fused_param
+                        if fused_params:
+                            wrapper._kt_fused_lora_params = fused_params
+
+                if storage_to_fused_param:
+                    kt_lora_params = get_kt_lora_params(kt_model)
+                    kt_lora_param_ids = {id(p) for p in kt_lora_params}
+                    added_fused_ids = set()
+                    for group in optimizer_grouped_parameters:
+                        kept_params = []
+                        removed_storage_ptrs = []
+                        for param in group.get("params", []):
+                            if id(param) in kt_lora_param_ids:
+                                removed_storage_ptrs.append(param.untyped_storage().data_ptr())
+                            else:
+                                kept_params.append(param)
+                        for storage_ptr in dict.fromkeys(removed_storage_ptrs):
+                            fused_param = storage_to_fused_param.get(storage_ptr)
+                            if fused_param is not None and id(fused_param) not in added_fused_ids:
+                                kept_params.append(fused_param)
+                                added_fused_ids.add(id(fused_param))
+                        group["params"] = kept_params
+
+                    if optimizer_grouped_parameters:
+                        first_group_params = optimizer_grouped_parameters[0].get("params", [])
+                        for fused_param in storage_to_fused_param.values():
+                            if id(fused_param) not in added_fused_ids:
+                                first_group_params.append(fused_param)
+                                added_fused_ids.add(id(fused_param))
+                        optimizer_grouped_parameters[0]["params"] = first_group_params
+
+                    self._kt_fused_optimizer_params = list(storage_to_fused_param.values())
+                    if hasattr(self, "accelerator"):
+                        # Accelerate has a one-time safety path in `backward()` that auto-adds
+                        # per-expert KT LoRA params when it thinks they are missing from the optimizer.
+                        # Once we replace those params with fused KT tensors, that injection must be skipped.
+                        self.accelerator._kt_lora_injected = True
+
                 self.optimizer = optimizer_cls(optimizer_grouped_parameters, **optimizer_kwargs)
 
             if "bitsandbytes" in str(optimizer_cls) and optimizer_kwargs.get("optim_bits", None) == 8:
@@ -1494,7 +1653,11 @@ class Trainer:
         self._total_loss_scalar = 0.0
         self._globalstep_last_logged = self.state.global_step
 
-        model.zero_grad()
+        if self.is_kt_enabled:
+            # Keep KT LoRA grad views alive (avoid set_to_none=True clearing them).
+            self.optimizer.zero_grad(set_to_none=False)
+        else:
+            model.zero_grad()
 
         self.control = self.callback_handler.on_train_begin(args, self.state, self.control)
 
@@ -1570,6 +1733,9 @@ class Trainer:
             self.optimizer, self.lr_scheduler = deepspeed_init(self, num_training_steps=max_steps)
 
         if not delay_optimizer_creation:
+            if self.is_kt_enabled and kt_adapt_peft_lora is not None:
+                kt_model = self.accelerator.unwrap_model(self.model, keep_torch_compile=False)
+                kt_adapt_peft_lora(kt_model)
             self.create_optimizer()
 
         # Pass `self.model_wrapped` so that `_wrap_model` can detect if the model is already
@@ -1589,6 +1755,9 @@ class Trainer:
                 # we only prepare the model as we don't have an optimizer
                 model = self.accelerator.prepare(self.model)
                 # using the model we prepared to create the optimizer
+                if self.is_kt_enabled and kt_adapt_peft_lora is not None:
+                    kt_model = self.accelerator.unwrap_model(self.model, keep_torch_compile=False)
+                    kt_adapt_peft_lora(kt_model)
                 self.create_optimizer(model)
                 self.optimizer = self.accelerator.prepare(self.optimizer)
             elif self.is_deepspeed_enabled and type(self.lr_scheduler).__name__ == "DummyScheduler":
@@ -1598,6 +1767,9 @@ class Trainer:
             else:
                 model, self.optimizer = self.accelerator.prepare(self.model, self.optimizer)
         else:
+            if self.is_kt_enabled and kt_adapt_peft_lora is not None:
+                kt_model = self.accelerator.unwrap_model(self.model, keep_torch_compile=False)
+                kt_adapt_peft_lora(kt_model)
             self.optimizer = self.accelerator.prepare(self.optimizer)
 
         # Create scheduler now that the optimizer won't change anymore
@@ -1747,10 +1919,152 @@ class Trainer:
                         )
                     self._tr_loss += tr_loss_step
 
-                self.current_flos += float(self.floating_point_ops(inputs))
+                if self.is_kt_enabled:
+                        # Cache floating_point_ops per token: the underlying num_parameters()
+                        # traverses all modules twice (~1.5s for MoE models) but the result is constant.
+                        if not hasattr(self, "_cached_flos_params"):
+                            unwrapped = self.accelerator.unwrap_model(self.model, keep_torch_compile=False)
+                            if hasattr(unwrapped, "num_parameters") and hasattr(unwrapped, "estimate_tokens"):
+                                self._cached_flos_params = (unwrapped.num_parameters(exclude_embeddings=True), unwrapped)
+                            else:
+                                self._cached_flos_params = None
+                        if self._cached_flos_params is not None:
+                            num_params, unwrapped_model = self._cached_flos_params
+                            self.current_flos += float(6 * unwrapped_model.estimate_tokens(inputs) * num_params)
+                        else:
+                            self.current_flos += float(self.floating_point_ops(inputs))
+                else:
+                        self.current_flos += float(self.floating_point_ops(inputs))
                 self._track_num_input_tokens(inputs)
 
                 if do_sync_step:
+                    if self.is_kt_enabled and not getattr(self, "_kt_optim_device_debug_printed", False):
+                            self._kt_optim_device_debug_printed = True
+                            try:
+                                raw_opt = self.optimizer
+                                unwrap_chain = [raw_opt.__class__.__name__]
+                                while hasattr(raw_opt, "optimizer"):
+                                    raw_opt = raw_opt.optimizer
+                                    unwrap_chain.append(raw_opt.__class__.__name__)
+
+                                device_dtype_counts = {}
+                                grad_device_dtype_counts = {}
+                                device_numel = {}
+                                grad_device_numel = {}
+                                num_params_total = 0
+                                num_params_with_grad = 0
+                                num_params_requires_grad = 0
+                                param_device_mismatch = 0
+
+                                top_cpu_params = []
+                                top_cuda_params = []
+
+                                for group_idx, group in enumerate(getattr(raw_opt, "param_groups", [])):
+                                    for p in group.get("params", []):
+                                        if p is None:
+                                            continue
+                                        num_params_total += 1
+                                        if getattr(p, "requires_grad", False):
+                                            num_params_requires_grad += 1
+                                        dev = getattr(p, "device", None)
+                                        dt = getattr(p, "dtype", None)
+                                        key = (str(dev), str(dt))
+                                        device_dtype_counts[key] = device_dtype_counts.get(key, 0) + 1
+                                        try:
+                                            n = int(p.numel())
+                                        except Exception:
+                                            n = 0
+                                        device_numel[str(dev)] = device_numel.get(str(dev), 0) + n
+
+                                        if str(dev).startswith("cpu"):
+                                            top_cpu_params.append((n, group_idx, tuple(p.shape), str(dt)))
+                                        elif str(dev).startswith("cuda"):
+                                            top_cuda_params.append((n, group_idx, tuple(p.shape), str(dt)))
+
+                                        g = getattr(p, "grad", None)
+                                        if g is not None:
+                                            num_params_with_grad += 1
+                                            gdev = getattr(g, "device", None)
+                                            gdt = getattr(g, "dtype", None)
+                                            gkey = (str(gdev), str(gdt))
+                                            grad_device_dtype_counts[gkey] = grad_device_dtype_counts.get(gkey, 0) + 1
+                                            try:
+                                                gn = int(g.numel())
+                                            except Exception:
+                                                gn = 0
+                                            grad_device_numel[str(gdev)] = grad_device_numel.get(str(gdev), 0) + gn
+                                            if dev is not None and gdev is not None and dev != gdev:
+                                                param_device_mismatch += 1
+
+                                top_cpu_params.sort(reverse=True)
+                                top_cuda_params.sort(reverse=True)
+
+                                logger.info(
+                                    "[KT DEBUG] Optimizer chain=%s torch=%s cuda=%s",
+                                    " -> ".join(unwrap_chain),
+                                    getattr(torch, "__version__", "unknown"),
+                                    getattr(torch.version, "cuda", "unknown"),
+                                )
+                                logger.info(
+                                    "[KT DEBUG] torch cpu_threads=%d interop_threads=%d OMP_NUM_THREADS=%s MKL_NUM_THREADS=%s",
+                                    torch.get_num_threads(),
+                                    torch.get_num_interop_threads(),
+                                    os.environ.get("OMP_NUM_THREADS", None),
+                                    os.environ.get("MKL_NUM_THREADS", None),
+                                )
+                                logger.info(
+                                    "[KT DEBUG] Optimizer groups=%d params_total=%d requires_grad=%d with_grad=%d grad_device_mismatch=%d",
+                                    len(getattr(raw_opt, "param_groups", [])),
+                                    num_params_total,
+                                    num_params_requires_grad,
+                                    num_params_with_grad,
+                                    param_device_mismatch,
+                                )
+
+                                for i, group in enumerate(getattr(raw_opt, "param_groups", [])):
+                                    logger.info(
+                                        "[KT DEBUG] group[%d] lr=%s wd=%s betas=%s eps=%s fused=%s foreach=%s capturable=%s differentiable=%s",
+                                        i,
+                                        group.get("lr", None),
+                                        group.get("weight_decay", None),
+                                        group.get("betas", None),
+                                        group.get("eps", None),
+                                        group.get("fused", None),
+                                        group.get("foreach", None),
+                                        group.get("capturable", None),
+                                        group.get("differentiable", None),
+                                    )
+
+                                logger.info("[KT DEBUG] Param (device,dtype)->count: %s", dict(sorted(device_dtype_counts.items())))
+                                logger.info("[KT DEBUG] Param device->numel: %s", dict(sorted(device_numel.items())))
+                                logger.info(
+                                    "[KT DEBUG] Grad (device,dtype)->count: %s", dict(sorted(grad_device_dtype_counts.items()))
+                                )
+                                logger.info("[KT DEBUG] Grad device->numel: %s", dict(sorted(grad_device_numel.items())))
+                                logger.info(
+                                    "[KT DEBUG] Top CPU params (numel,group,shape,dtype): %s", top_cpu_params[:10]
+                                )
+                                logger.info(
+                                    "[KT DEBUG] Top CUDA params (numel,group,shape,dtype): %s", top_cuda_params[:10]
+                                )
+                            except Exception as e:
+                                logger.info("[KT DEBUG] Optimizer device breakdown failed: %s", e)
+
+                        # KT LoRA gradients are computed on rank 0 (gather/scatter backward) and must be broadcast
+                        # before gradient clipping so all ranks see identical grads.
+                    if self.is_kt_enabled and sync_kt_lora_gradients is not None:
+                        if (
+                            not hasattr(self, "_kt_cached_unwrapped_model_for_sync")
+                            or self._kt_cached_unwrapped_model_for_sync[0] is not model
+                        ):
+                            self._kt_cached_unwrapped_model_for_sync = (
+                                model,
+                                self.accelerator.unwrap_model(model, keep_torch_compile=False),
+                            )
+                        sync_kt_lora_gradients(
+                            self._kt_cached_unwrapped_model_for_sync[1]
+                        )
+
                     grad_norm = None
                     if self.args.max_grad_norm > 0:
                         grad_norm = self._clip_grad_norm(model)
@@ -1758,6 +2072,8 @@ class Trainer:
 
                     self.control = self.callback_handler.on_pre_optimizer_step(self.args, self.state, self.control)
                     self.optimizer.step()
+                    if self.is_kt_enabled:
+                        update_kt_lora_pointers(model)
                     self.control = self.callback_handler.on_optimizer_step(self.args, self.state, self.control)
 
                     # get leaning rate before update
@@ -1768,7 +2084,12 @@ class Trainer:
                         if not isinstance(self.lr_scheduler, torch.optim.lr_scheduler.ReduceLROnPlateau):
                             self.lr_scheduler.step()
 
-                    model.zero_grad()
+                    if self.is_kt_enabled:
+                            # Use optimizer.zero_grad() instead of model.zero_grad() to avoid
+                            # traversing all modules of the large MoE model (expensive Python overhead).
+                            self.optimizer.zero_grad(set_to_none=False)
+                    else:
+                            model.zero_grad()
                     self.state.global_step += 1
                     self.state.epoch = epoch + (step + 1) / steps_in_epoch
                     self.control = self.callback_handler.on_step_end(self.args, self.state, self.control)
@@ -1893,7 +2214,11 @@ class Trainer:
 
         # Context manager is no-op if CP isn't enabled
         with cp_context():
-            model.train()
+            if not self.is_kt_enabled or not model.training:
+                # Skip redundant model.train() for KT MoE models when already in train mode.
+                # nn.Module.train() recursively visits all submodules (~800+ for MoE) and sets
+                # self.training = True via __setattr__, costing ~2s per step.
+                model.train()
             if hasattr(self.optimizer, "train") and callable(self.optimizer.train):
                 self.optimizer.train()
 
@@ -2490,7 +2815,65 @@ class Trainer:
         """Clip gradients to max_grad_norm. Returns the pre-clip gradient norm."""
         if is_sagemaker_mp_enabled() and self.args.fp16:
             return self.optimizer.clip_master_grads(self.args.max_grad_norm)
-        return self.accelerator.clip_grad_norm_(model.parameters(), self.args.max_grad_norm)
+        else:
+            if self.is_kt_enabled and not self.is_fsdp_enabled:
+                raw_opt = self.optimizer
+                while hasattr(raw_opt, "optimizer"):
+                    raw_opt = raw_opt.optimizer
+
+                cpu_params, cuda_params, other_params = [], [], []
+                seen_param_ids = set()
+                for group in getattr(raw_opt, "param_groups", []):
+                    for p in group.get("params", []):
+                        if p is None:
+                            continue
+                        pid = id(p)
+                        if pid in seen_param_ids:
+                            continue
+                        seen_param_ids.add(pid)
+                        if not getattr(p, "requires_grad", False):
+                            continue
+                        device_type = getattr(getattr(p, "device", None), "type", None)
+                        if device_type == "cpu":
+                            cpu_params.append(p)
+                        elif device_type == "cuda":
+                            cuda_params.append(p)
+                        else:
+                            other_params.append(p)
+                if not hasattr(self, "_kt_clip_param_source_debug_printed"):
+                    self._kt_clip_param_source_debug_printed = True
+                    logger.info(
+                        "[KT DEBUG] clip source=optimizer cpu_params=%d cuda_params=%d other_params=%d",
+                        len(cpu_params),
+                        len(cuda_params),
+                        len(other_params),
+                    )
+
+                self.accelerator.unscale_gradients()
+                from torch.utils._foreach_utils import _group_tensors_by_device_and_dtype
+
+                total_norm_sq = 0.0
+                grad_buckets = []
+                for params in (cpu_params, cuda_params, other_params):
+                    grads = [p.grad for p in params if p.grad is not None]
+                    if not grads:
+                        continue
+                    grouped = _group_tensors_by_device_and_dtype([grads])
+                    for (_, _), ([device_grads], _) in grouped.items():
+                        if not device_grads:
+                            continue
+                        device_norms = torch._foreach_norm(device_grads, 2)
+                        norm_device_type = getattr(getattr(device_grads[0], "device", None), "type", None)
+                        if norm_device_type == "cuda":
+                            total_norm_sq += float(torch.stack(device_norms).square().sum())
+                        else:
+                            total_norm_sq += sum(float(n) ** 2 for n in device_norms)
+                        grad_buckets.append(device_grads)
+
+                total_norm = total_norm_sq**0.5
+                return total_norm
+            else:
+                return self.accelerator.clip_grad_norm_(model.parameters(), self.args.max_grad_norm)
 
     def _get_grad_norm(self, model, grad_norm=None):
         """Return the gradient norm as a Python float."""
@@ -3227,9 +3610,13 @@ class Trainer:
             save_fsdp_model(
                 self.accelerator.state.fsdp_plugin, self.accelerator, self.model, output_dir, **get_fsdp_ckpt_kwargs()
             )
-            save_fsdp_optimizer(
-                self.accelerator.state.fsdp_plugin, self.accelerator, self.optimizer, self.model, output_dir
-            )
+            if self.is_kt_enabled:
+                if self.args.should_save:
+                    torch.save(self.optimizer.state_dict(), os.path.join(output_dir, OPTIMIZER_NAME))
+            else:
+                save_fsdp_optimizer(
+                    self.accelerator.state.fsdp_plugin, self.accelerator, self.optimizer, self.model, output_dir
+                )
         elif self.args.should_save:
             # deepspeed.save_checkpoint above saves model/optim/sched
             torch.save(self.optimizer.state_dict(), os.path.join(output_dir, OPTIMIZER_NAME))
@@ -3631,7 +4018,7 @@ class Trainer:
                     # In distributed training however, we load directly on each GPU and risk the GPU OOM as it's more
                     # likely to get OOM on CPU (since we load num_gpu times the optimizer state
                     map_location = self.args.device if self.args.world_size > 1 else "cpu"
-                    if self.is_fsdp_enabled:
+                    if self.is_fsdp_enabled and not self.is_kt_enabled:
                         load_fsdp_optimizer(
                             self.accelerator.state.fsdp_plugin,
                             self.accelerator,
@@ -3759,9 +4146,36 @@ class Trainer:
             Path(os.path.join(output_dir, "user_content.pt")).touch()
         elif self.is_fsdp_enabled:
             if "FULL_STATE_DICT" in str(self.accelerator.state.fsdp_plugin.state_dict_type):
-                state_dict = self.accelerator.get_state_dict(self.model)
-                if self.args.should_save:
-                    self._save(output_dir, state_dict=state_dict)
+                if self.is_kt_enabled:
+                    # KT + FSDP2: use FSDP2 state dict to gather sharded PEFT adapter
+                    # weights, then save only the adapter + KT MoE LoRA.
+                    from torch.distributed.checkpoint.state_dict import get_model_state_dict, StateDictOptions
+                    options = StateDictOptions(full_state_dict=True, cpu_offload=True)
+                    state_dict = get_model_state_dict(self.model, options=options)
+                    if self.args.should_save:
+                        unwrapped = self.accelerator.unwrap_model(self.model, keep_torch_compile=False)
+                        os.makedirs(output_dir, exist_ok=True)
+                        # Filter to only trainable (adapter) parameters
+                        trainable_keys = {
+                            name for name, p in unwrapped.named_parameters() if p.requires_grad
+                        }
+                        adapter_state = {k: v for k, v in state_dict.items() if k in trainable_keys}
+                        # Save via PEFT's save_pretrained with explicit state_dict
+                        if isinstance(unwrapped, PeftModel):
+                            unwrapped.save_pretrained(
+                                output_dir,
+                                state_dict=adapter_state,
+                                safe_serialization=self.args.save_safetensors,
+                            )
+                        # Append MoE LoRA to the adapter file
+                        save_kt_moe_to_adapter(unwrapped, output_dir)
+                        if self.processing_class is not None:
+                            self.processing_class.save_pretrained(output_dir)
+                        torch.save(self.args, os.path.join(output_dir, TRAINING_ARGS_NAME))
+                else:
+                    state_dict = self.accelerator.get_state_dict(self.model)
+                    if self.args.should_save:
+                        self._save(output_dir, state_dict=state_dict)
         elif self.is_deepspeed_enabled:
             try:
                 accept_exclude_frozen_parameters = "exclude_frozen_parameters" in set(
@@ -3832,6 +4246,9 @@ class Trainer:
 
         # Good practice: save your training arguments together with the trained model
         torch.save(self.args, os.path.join(output_dir, TRAINING_ARGS_NAME))
+        if self.is_kt_enabled and self.args.should_save:
+            kt_model = self.accelerator.unwrap_model(self.model, keep_torch_compile=False)
+            save_kt_moe_to_adapter(kt_model, output_dir)
 
     # ---- Logging & Metrics ----
 
